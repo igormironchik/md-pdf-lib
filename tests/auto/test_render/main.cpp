@@ -419,9 +419,9 @@ void TestRender::initTestCase()
     QFontDatabase::addApplicationFont(s_monoBoldFont);
     QFontDatabase::addApplicationFont(s_monoBoldItalicFont);
 
-    tex::LaTeX::init(":/res");
-
     MdPdf::initSharedResources();
+
+    tex::LaTeX::init("res/");
 
     m_thread = new QThread(this);
     m_thread->start();
@@ -431,6 +431,8 @@ void TestRender::cleanupTestCase()
 {
     m_thread->quit();
     m_thread->wait();
+
+    tex::LaTeX::release();
 }
 
 void TestRender::testFootnotes()

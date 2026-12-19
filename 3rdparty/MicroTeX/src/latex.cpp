@@ -96,10 +96,7 @@ string LaTeX::queryResourceLocation(string& custom_path) {
 
 void LaTeX::init(string res_root_path) {
   try {
-    auto path = queryResourceLocation(res_root_path);
-    if (!path.empty()) {
-      RES_BASE = path;
-    }
+  RES_BASE = res_root_path;
   } catch (std::exception&) {
   }
   if (_formula != nullptr) return;
