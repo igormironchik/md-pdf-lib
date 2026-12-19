@@ -29,6 +29,11 @@
 namespace MdPdf
 {
 
+inline SkColor color(const QColor &c)
+{
+    return SkColorSetRGB(c.red(), c.green(), c.blue());
+}
+
 //
 // SkiaPaintDevicePrivate
 //
@@ -133,8 +138,10 @@ struct SkiaPaintEnginePrivate {
     PdfAuxData &m_pdfData;
     //! Current SkPaint.
     SkPaint m_currentPaint;
-    //! Current fill color.
-    SkColor m_fillColor;
+    //! Currrent pen.
+    QPen m_pen;
+    //! Current brush.
+    QBrush m_brush;
 }; // struct SkiaPaintEnginePrivate
 
 //
@@ -216,38 +223,43 @@ void SkiaPaintEngine::drawPath(const QPainterPath &path)
 {
     if (d->m_isDrawing) {
         SkPathBuilder p;
-        QPointF start, end;
-        bool initialized = false;
+        p.setFillType(path.fillRule() == Qt::WindingFill
+                          ? SkPathFillType::kWinding
+                          : SkPathFillType::kEvenOdd);
+
+        QPointF subPathStart;
+        QPointF currentPos;
+        bool hasSubPath = false;
 
         for (int i = 0; i < path.elementCount(); ++i) {
             const auto &e = path.elementAt(i);
 
             switch (e.type) {
             case QPainterPath::MoveToElement: {
-                if (!initialized) {
-                    start = {e.x, e.y};
-                    initialized = true;
+                if (hasSubPath && currentPos == subPathStart) {
+                    p.close();
                 }
-
+                subPathStart = {e.x, e.y};
+                currentPos = subPathStart;
+                hasSubPath = true;
                 p.moveTo(e.x, e.y);
-            } break;
+                break;
+            }
 
             case QPainterPath::LineToElement: {
                 p.lineTo(e.x, e.y);
-                end = {e.x, e.y};
+                currentPos = {e.x, e.y};
             } break;
 
             case QPainterPath::CurveToElement: {
-                Q_ASSERT(path.elementAt(i + 1).type == QPainterPath::CurveToDataElement);
-                Q_ASSERT(path.elementAt(i + 2).type == QPainterPath::CurveToDataElement);
+                Q_ASSERT(i + 2 < path.elementCount());
+                const auto &c1 = path.elementAt(i + 1);
+                const auto &c2 = path.elementAt(i + 2);
+                Q_ASSERT(c1.type == QPainterPath::CurveToDataElement);
+                Q_ASSERT(c2.type == QPainterPath::CurveToDataElement);
 
-                const auto pp1 = QPointF(path.elementAt(i + 1).x, path.elementAt(i + 1).y);
-                const auto pp2 = QPointF(path.elementAt(i + 2).x, path.elementAt(i + 2).y);
-
-                end = {e.x, e.y};
-
-                p.cubicTo(e.x, e.y, pp1.x(), pp1.y(), pp2.x(), pp2.y());
-
+                p.cubicTo(e.x, e.y, c1.x, c1.y, c2.x, c2.y);
+                currentPos = {c2.x, c2.y};
                 i += 2;
             } break;
 
@@ -256,16 +268,29 @@ void SkiaPaintEngine::drawPath(const QPainterPath &path)
             }
         }
 
-        SkPaint paint = d->m_currentPaint;
-        paint.setStyle(start == end ? SkPaint::kFill_Style : SkPaint::kStroke_Style);
-
-        if (paint.getStyle() == SkPaint::kFill_Style) {
-            paint.setColor(d->m_fillColor);
+        if (hasSubPath && currentPos == subPathStart) {
+            p.close();
         }
+
+        SkPath skPath = p.detach();
 
         pdfPainter()->save();
         pdfPainter()->setMatrix(d->m_transform);
-        pdfPainter()->drawPath(p.detach(), paint);
+
+        if (d->m_brush.style() != Qt::NoBrush) {
+            SkPaint fillPaint = d->m_currentPaint;
+            fillPaint.setStyle(SkPaint::kFill_Style);
+            fillPaint.setColor(color(d->m_brush.color()));
+            pdfPainter()->drawPath(skPath, fillPaint);
+        }
+
+        if (d->m_pen != Qt::NoPen) {
+            SkPaint strokePaint = d->m_currentPaint;
+            strokePaint.setStyle(SkPaint::kStroke_Style);
+            strokePaint.setColor(color(d->m_pen.color()));
+            pdfPainter()->drawPath(skPath, strokePaint);
+        }
+
         pdfPainter()->restore();
     }
 }
@@ -402,11 +427,6 @@ inline SkPaint::Join joinStyle(Qt::PenJoinStyle s)
     }
 }
 
-inline SkColor color(const QColor &c)
-{
-    return SkColorSetRGB(c.red(), c.green(), c.blue());
-}
-
 Font SkiaPaintEngine::qFontToSkia(const QFont &f)
 {
     auto id = tex::FontInfo::__id(f.family().toStdString());
@@ -484,11 +504,11 @@ void SkiaPaintEngine::updateState(const QPaintEngineState &state)
         d->m_currentPaint.setStrokeJoin(joinStyle(p.joinStyle()));
         d->m_currentPaint.setColor(color(p.color()));
         d->m_currentPaint.setStrokeMiter(p.miterLimit());
-        d->m_fillColor = color(p.brush().color());
+        d->m_pen = p;
     }
 
     if (st & QPaintEngine::DirtyBrush) {
-        d->m_fillColor = color(state.brush().color());
+        d->m_brush = state.brush();
     }
 
     // if (st & QPaintEngine::DirtyFont) {

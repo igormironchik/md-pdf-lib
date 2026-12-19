@@ -421,7 +421,7 @@ void TestRender::initTestCase()
 
     MdPdf::initSharedResources();
 
-    tex::LaTeX::init("res/");
+    tex::LaTeX::init();
 
     m_thread = new QThread(this);
     m_thread->start();
