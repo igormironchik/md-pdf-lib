@@ -21,6 +21,15 @@ class Formula;
 
 class MacroInfo;
 
+// Reset the per-formula expansion budget shared by every parser working on
+// one formula. Called once before each top-level parse.
+void resetExpansionWork(size_t sourceLength);
+void countParseWork(int64_t amount);
+
+void resetLimitExceeded();
+void markLimitExceeded();
+bool limitExceeded();
+
 /** This class implements a parser for latex formulas */
 class TeXParser {
 private:
@@ -29,6 +38,11 @@ private:
   int _line, _col;
   int _group;
   int _atIsLetter;
+  // Number of macro and environment inflations done so far in this parser's
+  // preprocess pass; bounded to stop self-referential definitions (e.g.
+  // \newcommand{\x}{\x}\x, \newenvironment{a}{\begin{a}}{}) from looping
+  // forever. See inflateNewCmd and inflateEnv.
+  int _expansions = 0;
   bool _insertion;
   bool _arrayMode;
   bool _isMathMode;
@@ -103,6 +117,9 @@ private:
     Formula* formula,
     bool firstPass
   );
+
+  /** Give the formula an empty root if parsing produced no atom at all. */
+  void addEmptyRootIfNeeded();
 
 public:
   static bool _isLoading;
@@ -347,7 +364,7 @@ public:
    * alpha characters and eventually a @ if makeAtletter activated
    */
   inline bool isValidCharInCmd(wchar_t ch) const {
-    return isalpha(ch) || (_atIsLetter != 0 && ch == '@');
+    return isAsciiAlpha(ch) || (_atIsLetter != 0 && ch == '@');
   }
 };
 

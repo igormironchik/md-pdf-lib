@@ -4,8 +4,34 @@
 #include "core/core.h"
 #include "core/formula.h"
 
+#include <climits>
+#include <cmath>
+
 using namespace std;
 using namespace tex;
+
+namespace {
+
+// Casting a float that is NaN or outside the range of int is undefined, and
+// so is adding two such sizes together. The box dimensions reaching here are
+// built from formula-supplied lengths and scale factors, so both are
+// reachable from a message. Saturating lets the caller see an honestly huge
+// size and reject the formula, rather than a wrapped-around negative one that
+// looks like a valid small size.
+int rasterBound(float value) {
+  const auto bound = std::ceil(value);
+  if (!(bound > float(INT_MIN))) return INT_MIN;
+  if (!(bound < float(INT_MAX))) return INT_MAX;
+  return static_cast<int>(bound);
+}
+
+int rasterSum(int a, int b) {
+  if (b > 0 && a > INT_MAX - b) return INT_MAX;
+  if (b < 0 && a < INT_MIN - b) return INT_MIN;
+  return a + b;
+}
+
+}
 
 const color TeXRender::_defaultcolor = black;
 float TeXRender::_defaultSize = -1;
@@ -19,7 +45,10 @@ TeXRender::TeXRender(const sptr<Box>& box, float textSize, bool trueValues) {
   } else {
     _textSize = textSize;
   }
-  if (!trueValues) _insets += (int) (0.18f * textSize);
+  // rasterBound: textSize reaches here scaled by \magnification or
+  // \DeclareMathSizes from the formula, so the cast can see a value outside
+  // int range (same class the helper was added for).
+  if (!trueValues) _insets += rasterBound(0.18f * textSize);
   if (Box::DEBUG) {
     const auto group = wrap(box);
     _box = group;
@@ -75,26 +104,31 @@ float TeXRender::getTextSize() const {
 }
 
 int TeXRender::getHeight() const {
-  return (int) (
-    _box->_height * _textSize +
-    _box->_depth * _textSize +
-    _insets.top + _insets.bottom
+  return rasterSum(
+    rasterBound(_box->_height * _textSize + _insets.top),
+    getDepth()
   );
 }
 
 int TeXRender::getDepth() const {
-  return (int) (_box->_depth * _textSize + _insets.bottom);
+  return rasterSum(
+    rasterBound(_box->_depth * _textSize + _insets.bottom),
+    1
+  );
 }
 
 int TeXRender::getWidth() const {
-  return (int) (_box->_width * _textSize + _insets.left + _insets.right);
+  return rasterSum(
+    rasterBound(_box->_width * _textSize + _insets.left + _insets.right),
+    1
+  );
 }
 
 float TeXRender::getBaseline() const {
-  return (
-    (_box->_height * _textSize + _insets.top) /
-    ((_box->_height + _box->_depth) * _textSize + _insets.top + _insets.bottom)
-  );
+  // double: getHeight()/getDepth() saturate at the int extremes for absurd
+  // formulas, so their difference does not necessarily fit in an int.
+  const auto height = getHeight();
+  return height ? float((double(height) - getDepth()) / double(height)) : 0.f;
 }
 
 void TeXRender::setTextSize(float textSize) {
@@ -111,7 +145,7 @@ Insets TeXRender::getInsets() {
 
 void TeXRender::setInsets(const Insets& insets, bool trueval) {
   _insets = insets;
-  if (!trueval) _insets += (int) (0.18f * _textSize);
+  if (!trueval) _insets += rasterBound(0.18f * _textSize);
 }
 
 void TeXRender::setWidth(int width, Alignment align) {
@@ -133,7 +167,18 @@ void TeXRender::setHeight(int height, Alignment align) {
 }
 
 void TeXRender::draw(Graphics2D& g2, int x, int y) {
-  color old = g2.getColor();
+  const color old = g2.getColor();
+  // Restored on every exit, including a throw out of the box tree: the
+  // scaled transform must not leak into the caller's painter.
+  struct G2Restore {
+    Graphics2D& g2;
+    color old;
+    ~G2Restore() {
+      g2.reset();
+      g2.setColor(old);
+    }
+  } restore{g2, old};
+
   g2.scale(_textSize, _textSize);
   if (!isTransparent(_fg)) {
     g2.setColor(_fg);
@@ -143,10 +188,6 @@ void TeXRender::draw(Graphics2D& g2, int x, int y) {
 
   // draw formula box
   _box->draw(g2, (x + _insets.left) / _textSize, (y + _insets.top) / _textSize + _box->_height);
-
-  // restore
-  g2.reset();
-  g2.setColor(old);
 }
 
 DefaultTeXFont* TeXRenderBuilder::createFont(float size, int type) {
@@ -177,11 +218,13 @@ TeXRender* TeXRenderBuilder::build(const sptr<Atom>& fc) {
     : createFont(_textSize, _type)
   );
   sptr<TeXFont> tf(font);
-  Environment* env;
+  // Owning from the start: createBox below throws (the box budget is the
+  // reachable case), and a raw env would leak on that path.
+  std::unique_ptr<Environment> env;
   if (_widthUnit != UnitType::none && _textWidth != 0) {
-    env = new Environment(_style, tf, _widthUnit, _textWidth);
+    env = std::make_unique<Environment>(_style, tf, _widthUnit, _textWidth);
   } else {
-    env = new Environment(_style, tf);
+    env = std::make_unique<Environment>(_style, tf);
   }
 
   if (_lineSpaceUnit != UnitType::none) {
@@ -206,6 +249,5 @@ TeXRender* TeXRenderBuilder::build(const sptr<Atom>& fc) {
 
   if (!isTransparent(_fg)) render->setForeground(_fg);
 
-  delete env;
   return render;
 }

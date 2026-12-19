@@ -32,7 +32,23 @@ public:
   /** The alignment type of the atom (default value: none) */
   Alignment _alignment = Alignment::none;
 
+  /**
+   * How many wrapper atoms deep this atom sits.
+   *
+   * Some atoms attach themselves to whatever atom precedes them -- scripts and
+   * big-operator limits do -- so a flat run of them ("x^1^1^1", "\sum^1^1^1")
+   * builds an atom chain as long as the run, without ever nesting the parser.
+   * The parse depth limit therefore never sees it, while createBox() walks the
+   * chain recursively and overflows the stack, which no caller can catch.
+   * Wrappers that can chain call inheritWrapDepth() so the chain is bounded
+   * wherever it is built, and across differing wrapper types.
+   */
+  int _wrapDepth = 0;
+
   Atom() = default;
+
+  /** Adopt the base atom's chain depth, refusing to extend it too far. */
+  void inheritWrapDepth(const sptr<Atom>& base);
 
   /**
    * Get the type of the leftermost child atom. Most atoms have no child
@@ -76,6 +92,22 @@ public:
   virtual sptr<Atom> clone() const override { return sptr<Atom>(new type(*this)); }
 #endif
 };
+
+/**
+ * Take a copy of an atom before overriding one of its properties.
+ *
+ * Atoms are not always private to the formula holding them: SymbolAtom::get()
+ * and Formula::get() hand out entries of process-wide caches that outlive
+ * every formula. Writing a type, an alignment or a limits mode straight into
+ * such an atom therefore changes how every later formula in the process
+ * renders -- "x{+}y" turned the shared "+" into an ordinary atom for good, and
+ * every formula parsed afterwards lost its binary-operator spacing. Since a
+ * caller cannot tell a cached atom from a freshly built one, anything that
+ * overrides a property works on its own copy instead.
+ */
+[[nodiscard]] inline sptr<Atom> privateCopy(const sptr<Atom>& atom) {
+  return (atom == nullptr) ? nullptr : atom->clone();
+}
 
 }  // namespace tex
 

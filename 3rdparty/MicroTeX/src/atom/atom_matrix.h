@@ -53,6 +53,7 @@ public:
 };
 
 class VlineAtom;
+class MulticolumnAtom;
 
 enum class MatrixType : i8 {
   array,
@@ -83,18 +84,22 @@ private:
 
   void parsePositions(std::wstring opt, std::vector<Alignment>& lpos);
 
+  // Number of columns the given multi-column cell really covers, clamped to
+  // the columns that exist to the right of `j`.
+  int multicolumnSpan(const MulticolumnAtom* mca, int j) const;
+
   sptr<Box> generateMulticolumn(
     Environment& env,
     const sptr<Box>& b,
     const float* hsep,
     const float* colWidth,
-    int i,
+    MulticolumnAtom* mca,
     int j
   );
 
   static void recalculateLine(
     int rows,
-    sptr<Box>** boxarr,
+    std::vector<std::vector<sptr<Box>>>& boxarr,
     std::vector<sptr<Atom>>& multiRows,
     float* height,
     float* depth,
@@ -102,7 +107,7 @@ private:
     float vspace
   );
 
-  float* getColumnSep(Environment& env, float width);
+  std::vector<float> getColumnSep(Environment& env, float width);
 
   void applyCell(WrapperBox& box, int i, int j);
 
@@ -139,6 +144,11 @@ public:
 
   static void defineColumnSpecifier(const std::wstring& rep, const std::wstring& spe);
 
+  // Reset the globally-mutable matrix state (user-defined column types via
+  // \newcolumntype and the \arrayrulecolor line color) back to defaults, so
+  // one formula's definitions do not leak into later ones.
+  static void resetState();
+
   __decl_clone(MatrixAtom)
 };
 
@@ -169,7 +179,7 @@ public:
     float drt = env.getTeXFont()->getDefaultRuleThickness(env.getStyle());
     auto b = sptrOf<RuleBox>(_height, drt, _shift, MatrixAtom::LINE_COLOR, true);
     auto sep = sptrOf<StrutBox>(2 * drt, 0.f, 0.f, 0.f);
-    auto* hb = new HBox();
+    auto hb = sptrOf<HBox>();
     for (int i = 0; i < _n - 1; i++) {
       hb->add(b);
       hb->add(sep);
@@ -177,7 +187,7 @@ public:
 
     if (_n > 0) hb->add(b);
 
-    return sptr<Box>(hb);
+    return hb;
   }
 
   __decl_clone(VlineAtom)

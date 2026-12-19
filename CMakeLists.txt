@@ -71,6 +71,9 @@ endif()
 set(_DISABLE_INSTALLATION TRUE)
 
 if (NOT TARGET LaTeX)
+    set(HAVE_LOG OFF CACHE INTERNAL "" FORCE)
+    set(GRAPHICS_DEBUG OFF CACHE INTERNAL "" FORCE)
+    set(QT ON CACHE INTERNAL "" FORCE)
     add_subdirectory(3rdparty/MicroTeX)
 endif()
 

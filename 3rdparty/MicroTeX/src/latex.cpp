@@ -1,10 +1,15 @@
 #include "latex.h"
 
+#include "atom/atom_basic.h"
+#include "atom/atom_impl.h"
+#include "atom/atom_matrix.h"
+#include "atom/atom_row.h"
 #include "core/core.h"
 #include "core/formula.h"
 #include "core/macro.h"
+#include "core/parser.h"
 #include "fonts/fonts.h"
-#if CLATEX_CXX17
+#if CLATEX_CXX17 && !defined(__APPLE__)
 #include <filesystem>
 #endif
 
@@ -53,10 +58,13 @@ string LaTeX::queryResourceLocation(string& custom_path) {
   // to potential paths.
   char* home = getenv("HOME");
   if (home != NULL && strcmp(home, "") != 0) {
-    char* userdata_fallback;
-    asprintf(&userdata_fallback, "%s/.local/share/clatexmath/", home);
-    paths.push(string(userdata_fallback));
-    delete userdata_fallback;
+    char* userdata_fallback = nullptr;
+    // asprintf returns malloc'd memory (delete would be a mismatched-free)
+    // and leaves the pointer undefined on failure.
+    if (asprintf(&userdata_fallback, "%s/.local/share/clatexmath/", home) >= 0) {
+      paths.push(string(userdata_fallback));
+      free(userdata_fallback);
+    }
   }
   paths.push("/usr/share/clatexmath/");
   paths.push("/usr/local/share/clatexmath/");
@@ -64,7 +72,7 @@ string LaTeX::queryResourceLocation(string& custom_path) {
   // goes through the list of potential paths. if it finds a path that contains
   // .clatexmath-res_root, it returns it. Otherwise return an empty string.
   while (!paths.empty()) {
-#if CLATEX_CXX17
+#if CLATEX_CXX17 && !defined(__APPLE__)
     filesystem::path p = paths.front();
     p.append(CHECK_FILE);
     if (filesystem::exists(p)) {
@@ -96,7 +104,10 @@ string LaTeX::queryResourceLocation(string& custom_path) {
 
 void LaTeX::init(string res_root_path) {
   try {
-  RES_BASE = res_root_path;
+    auto path = queryResourceLocation(res_root_path);
+    if (!path.empty()) {
+      RES_BASE = path;
+    }
   } catch (std::exception&) {
   }
   if (_formula != nullptr) return;
@@ -105,6 +116,34 @@ void LaTeX::init(string res_root_path) {
   DefaultTeXFont::_init_();
   Formula::_init_();
   TextRenderingBox::_init_();
+
+  // Snapshot the built-in macro set now that all predefined commands and
+  // environments are registered, so _reset() (run before each parse) can
+  // roll back anything a formula defines without dropping the built-ins.
+  NewCommandMacro::_captureBuiltins();
+  Formula::_cachePredefined();
+
+  _formula = new Formula();
+  _builder = new TeXRenderBuilder();
+}
+
+void LaTeX::initBundled() {
+  // PROBE PATCH: bypass queryResourceLocation entirely. RES_BASE keeps its
+  // default "res", and Font_qt(file, size) in platform/qt/graphic_qt.cpp
+  // prepends ":/" when the file is missing on disk -- so font references
+  // resolve to ":/res/fonts/..." and can be served from a bundled .qrc.
+  if (_formula != nullptr) return;
+
+  NewCommandMacro::_init_();
+  DefaultTeXFont::_init_();
+  Formula::_init_();
+  TextRenderingBox::_init_();
+
+  // Snapshot the built-in macro set now that all predefined commands and
+  // environments are registered, so _reset() (run before each parse) can
+  // roll back anything a formula defines without dropping the built-ins.
+  NewCommandMacro::_captureBuiltins();
+  Formula::_cachePredefined();
 
   _formula = new Formula();
   _builder = new TeXRenderBuilder();
@@ -130,12 +169,33 @@ void LaTeX::setDebug(bool debug) {
 }
 
 TeXRender* LaTeX::parse(const wstring& latex, int width, float textSize, float lineSpace, color fg) {
+  // Untrusted input: roll back any global state a previous formula mutated
+  // (user macros, \newcolumntype column types, \arrayrulecolor line color,
+  // \definecolor palette entries, \cornersize oval radius, \externalfont text
+  // font, \breakEverywhere, \DeclareMathSizes / \magnification sizes) so
+  // definitions can't leak between formulas. A formula's own definitions
+  // still apply within itself (they are made during this parse, after this
+  // reset).
+  NewCommandMacro::_reset();
+  MatrixAtom::resetState();
+  ColorAtom::resetColors();
+  OvalAtom::resetState();
+  TextRenderingBox::resetFont();
+  RowAtom::_breakEveywhere = false;
+  DefaultTeXFont::resetMathSizes();
+  resetBoxBudget();
+  resetExpansionWork(latex.size());
+  resetLimitExceeded();
+
   bool lined = true;
   if (startswith(latex, L"$$") || startswith(latex, L"\\[")) {
     lined = false;
   }
   Alignment align = lined ? Alignment::left : Alignment::center;
   _formula->setLaTeX(latex);
+  if (limitExceeded()) {
+    throw ex_parse("Formula goes over a limit!");
+  }
   TeXRender* render =
     _builder->setStyle(TexStyle::display)
       .setTextSize(textSize)

@@ -5,7 +5,7 @@
 #include "core/parser.h"
 #include "fonts/alphabet.h"
 #include "fonts/fonts.h"
-#include "res/parser/formula_parser.h"
+// PROBE PATCH: tinyxml2-backed loaders removed.
 
 using namespace std;
 using namespace tex;
@@ -62,7 +62,12 @@ Formula::Formula(const TeXParser& tp, const wstring& latex, bool preprocess)
   if (tp.isPartial()) {
     try {
       _parser.parse();
-    } catch (exception& e) {}
+    } catch (exception& e) {
+      // Same fallback as the sibling constructors: callers use _root
+      // unchecked (e.g. StyleAtom from \displaystyle), so a swallowed
+      // parse failure must not leave it null.
+      if (_root == nullptr) _root = sptrOf<EmptyAtom>();
+    }
   } else {
     _parser.parse();
   }
@@ -133,6 +138,16 @@ void Formula::setDEBUG(bool b) {
   Box::DEBUG = b;
 }
 
+// Parsed before any formula, so none can leave its own result in the cache.
+void Formula::_cachePredefined() {
+  for (const auto& entry : _predefinedTeXFormulasAsString) {
+    try {
+      get(entry.first);
+    } catch (exception&) {
+    }
+  }
+}
+
 sptr<Formula> Formula::get(const wstring& name) {
   auto it = _predefinedTeXFormulas.find(name);
   if (it == _predefinedTeXFormulas.end()) {
@@ -170,9 +185,11 @@ FontInfos* Formula::getExternalFont(const UnicodeBlock& block) {
 }
 
 void Formula::addSymbolMappings(const string& file) {
-  TeXFormulaSettingParser parser(file);
-  parser.parseSymbol(_symbolMappings, _symbolTextMappings);
-  parser.parseSymbol2Formula(_symbolFormulaMappings, _symbolTextMappings);
+  // PROBE PATCH: TeXFormulaSettingParser (tinyxml2-backed) removed. The
+  // built-in symbol/formula tables registered at startup are authoritative.
+  throw ex_invalid_state(
+    "Formula::addSymbolMappings(file) is disabled in this MicroTeX build "
+    "(XML resource loaders removed): " + file);
 }
 
 void Formula::_free_() {
@@ -188,6 +205,7 @@ ArrayFormula::ArrayFormula() : _row(0), _col(0) {
 void ArrayFormula::addCol() {
   _array[_row].push_back(_root);
   _root = nullptr;
+  _overCount = 0;
   _col++;
 }
 
@@ -197,14 +215,22 @@ void ArrayFormula::addCol(int n) {
     _array[_row].push_back(nullptr);
   }
   _root = nullptr;
+  _overCount = 0;
   _col += n;
 }
 
 void ArrayFormula::insertAtomIntoCol(int col, const sptr<Atom>& atom) {
   _col++;
   for (size_t j = 0; j < _row; j++) {
-    auto it = _array[j].begin();
-    _array[j].insert(it + col, atom);
+    auto& row = _array[j];
+    // Rows may be shorter than the insertion column: checkDimensions() leaves
+    // rows starting with an empty or intertext cell unpadded (e.g. the empty
+    // first row of \begin{array}{ccc@{x}}\\a&b&c\end{array} keeps one cell
+    // while cols() is 3), so inserting at begin() + col would write past the
+    // end of such a row. Pad with empty cells first, which also places the
+    // @-separator atom in its intended column for those rows.
+    if (row.size() < size_t(col)) row.resize(col, nullptr);
+    row.insert(row.begin() + col, atom);
   }
 }
 
@@ -241,12 +267,12 @@ int ArrayFormula::cols() const {
 }
 
 sptr<VRowAtom> ArrayFormula::getAsVRow() {
-  auto* vr = new VRowAtom();
+  auto vr = sptrOf<VRowAtom>();
   vr->setAddInterline(true);
   for (auto& c : _array) {
     for (auto& j : c) vr->append(j);
   }
-  return sptr<VRowAtom>(vr);
+  return vr;
 }
 
 void ArrayFormula::checkDimensions() {
@@ -259,6 +285,17 @@ void ArrayFormula::checkDimensions() {
   for (size_t i = 1; i < _row; i++) {
     if (_array[i].size() > _col) _col = _array[i].size();
   }
+
+  // The padding below materializes _row*_col cells, and nothing else bounds
+  // that product on this path: the matching cap in MatrixAtom runs later, at
+  // layout, and the top-level \\ path never reaches a MatrixAtom at all. A
+  // formula within the input length limit can still pair thousands of
+  // columns with thousands of rows, which is hundreds of megabytes of padded
+  // empty cells here (and again in getAsVRow), so enforce the layout cap's
+  // value before allocating. Real matrices are nowhere near it.
+  constexpr int64_t kMaxArrayCells = 100000;
+  if (int64_t(_row) * int64_t(_col) > kMaxArrayCells)
+    throw ex_parse("Matrix is too large!");
 
   for (size_t i = 0; i < _row; i++) {
     size_t j = _array[i].size();

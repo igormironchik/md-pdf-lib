@@ -12,10 +12,13 @@
 #include <QColor>
 #include <QFont>
 #include <QFontDatabase>
+#include <QFontInfo>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPen>
 #include <QPointF>
 #include <QRectF>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTransform>
@@ -26,6 +29,32 @@ using namespace tex;
 using namespace std;
 
 QMap<QString, QString> Font_qt::_loaded_families;
+
+namespace {
+
+// The system font database resolves families by name, so a system font
+// sharing a family name with our bundled ones (texlive installs cmmi10
+// etc.) used to shadow them and glyphs silently vanished. The bundled
+// families are prefixed now, but keep loud diagnostics for the log.
+void warnIfResolvedDifferently(const QFont& font, const QString& family) {
+  // \externalfont{...} feeds arbitrary family names through here, and this
+  // set is process-global and never shrinks, so cap it: past the cap the
+  // diagnostic is simply skipped instead of the set growing with the
+  // session. The bundled families are a handful of names.
+  static constexpr int kMaxCheckedFamilies = 256;
+  static QSet<QString> checked;
+  if (family.isEmpty() || checked.contains(family)) return;
+  if (checked.size() >= kMaxCheckedFamilies) return;
+  checked.insert(family);
+  const QFontInfo info(font);
+  if (info.family().compare(family, Qt::CaseInsensitive) != 0) {
+    qWarning()
+      << "MicroTeX: font family" << family
+      << "resolved to" << info.family();
+  }
+}
+
+} // namespace
 
 namespace tex {
 // Some wstrings arrive with a \0 at end, so we remove when converting
@@ -44,10 +73,15 @@ Font_qt::Font_qt(const string& family, int style, float size) {
 //  qInfo() << "new font" << QString::fromStdString(family) << style << size;
 
   _font.setFamily(QString::fromStdString(family));
-  _font.setPointSizeF(size);
+  // PROBE PATCH: MicroTeX's layout treats `size' as pixels; setPointSizeF
+  // would re-scale by the platform DPI (e.g. 1.33x on Windows 96 DPI),
+  // making glyphs overflow their reserved cells. Use pixelSize instead.
+  _font.setPixelSize(qMax(1, int(qRound(size))));
 
   _font.setBold(style & BOLD);
   _font.setItalic(style & ITALIC);
+
+  warnIfResolvedDifferently(_font, QString::fromStdString(family));
 }
 
 Font_qt::Font_qt(const string& file, float size)
@@ -55,7 +89,8 @@ Font_qt::Font_qt(const string& file, float size)
 //  qInfo() << "new font" << QString::fromStdString(file) << size;
 
   // set size for newly loaded and previously loaded font
-  _font.setPointSizeF(size);
+  // PROBE PATCH: see Font_qt(family, style, size) above.
+  _font.setPixelSize(qMax(1, int(qRound(size))));
 
   QString filename(QString::fromStdString(file));
   if(!QFile::exists(filename)) {
@@ -75,18 +110,15 @@ Font_qt::Font_qt(const string& file, float size)
   QFontDatabase db;
   int id = db.addApplicationFont(filename);
   if( id == -1 ) {
-#ifdef HAVE_LOG
-    __log << file << " failed to load\n";
-#endif
+    qWarning() << "MicroTeX: failed to load font file" << filename;
   } else {
     QStringList families = db.applicationFontFamilies(id);
     if( families.size() > 0 ) {
       _loaded_families[filename] = families.first();
       _font.setFamily(families.first());
+      warnIfResolvedDifferently(_font, families.first());
     } else {
-#ifdef HAVE_LOG
-    __log << file << " no font families found\n";
-#endif
+      qWarning() << "MicroTeX: no font families in" << filename;
     }
   }
 }
@@ -107,7 +139,8 @@ QFont Font_qt::getQFont() const {
 }
 
 float Font_qt::getSize() const {
-  return _font.pointSizeF();
+  const auto pixelSize = _font.pixelSize();
+  return (pixelSize > 0) ? pixelSize : _font.pointSizeF();
 }
 
 sptr<Font> Font_qt::deriveFont(int style) const {
@@ -153,8 +186,7 @@ void TextLayout_qt::getBounds(Rect& r) {
 
 void TextLayout_qt::draw(Graphics2D& g2, float x, float y) {
   Graphics2D_qt& g = static_cast<Graphics2D_qt&>(g2);
-  g.getQPainter()->setFont(_font);
-  g.getQPainter()->drawText(QPointF(x, y), _text);
+  g.drawTextAsPath(_font, _text, x, y);
 }
 
 sptr<TextLayout> TextLayout::create(const std::wstring& src, const sptr<Font>& font) {
@@ -295,15 +327,27 @@ void Graphics2D_qt::drawChar(wchar_t c, float x, float y) {
 }
 
 void Graphics2D_qt::drawText(const std::wstring& t, float x, float y) {
+  drawTextAsPath(_font->getQFont(), wstring_to_QString(t), x, y);
+}
 
-  _painter->setFont(_font->getQFont());
-
-  QString text = wstring_to_QString(t);
-  //qInfo() << "text" << x << y << text << text.toLocal8Bit();
-  //for(size_t i=0; i<t.size(); ++i)
-  //  qInfo() << 'v' << int(t[i]);
-
-  _painter->drawText(QPointF(x, y), text);
+void Graphics2D_qt::drawTextAsPath(
+    const QFont& font,
+    const QString& text,
+    float x,
+    float y) {
+  // Draw glyphs as filled outlines instead of QPainter::drawText: glyph
+  // fonts are 1px and get their size from the painter transform, while
+  // FreeType 2.14.2+ refuses to rasterize bitmaps over 10-16 ppem with
+  // FT_Err_Raster_Overflow (0x62), leaving such glyphs blank:
+  // https://gitlab.freedesktop.org/freetype/freetype/-/commit/341049a95bacfc5debf6c9daf537b7acec27f3dd
+  QPainterPath path;
+  path.setFillRule(Qt::WindingFill);
+  path.addText(QPointF(x, y), font, text);
+  _painter->save();
+  _painter->setRenderHint(QPainter::Antialiasing, true);
+  _painter->setPen(Qt::NoPen);
+  _painter->fillPath(path, getQBrush());
+  _painter->restore();
 }
 
 void Graphics2D_qt::drawLine(float x1, float y1, float x2, float y2) {

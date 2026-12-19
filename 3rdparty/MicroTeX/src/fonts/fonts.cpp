@@ -6,7 +6,8 @@
 #include "fonts/symbol_reg.h"
 #include "graphic/graphic.h"
 #include "render.h"
-#include "res/parser/font_parser.h"
+// PROBE PATCH: tinyxml2-backed font/symbol parser removed; only the
+// compiled-in font tables (cmr10.def.cpp et al.) drive metrics now.
 
 using namespace std;
 using namespace tex;
@@ -61,12 +62,15 @@ void DefaultTeXFont::__push_symbols(const __symbol_component* symbols, const int
 
 void DefaultTeXFont::addTeXFontDescription(
   const string& base, const string& file) {
-  DefaultTeXFontParser parser(base, file);
-  parser.parseFontDescriptions();
-  parser.parseExtraPath();
-  const auto x = parser.parseTextStyleMappings();
-  _textStyleMappings.insert(x.begin(), x.end());
-  parser.parseSymbolMappings(_symbolMappings);
+  // PROBE PATCH: tinyxml2-backed parser removed. Cyrillic/Greek alphabet
+  // packages, which were the only callers of this path, are no longer
+  // loadable at runtime. The exception thrown here is silently caught in
+  // addAlphabet(reg)'s catch(ex_alphabet_registration), so non-Latin
+  // characters fall through to the default font handler -- matching the
+  // pre-strip behaviour when the XML files were missing on disk.
+  throw ex_alphabet_registration(
+    "External font description loading is disabled in this build: "
+    + base + "/" + file);
 }
 
 void DefaultTeXFont::addAlphabet(
@@ -80,7 +84,20 @@ void DefaultTeXFont::addAlphabet(
   if (!b) {
     TeXParser::_isLoading = true;
     string file = lang;
-    addTeXFontDescription(base, file);
+    try {
+      addTeXFontDescription(base, file);
+    } catch (...) {
+      // Record the attempted blocks and restore the flag: leaving
+      // _isLoading set (as a throw used to do) disables the alphabet
+      // registration check for the rest of the process, and resetting it
+      // without recording would re-run this failing path for every later
+      // character of the same block.
+      for (size_t i = 0; i < alphabet.size(); i++) {
+        _loadedAlphabets.push_back(alphabet[i]);
+      }
+      TeXParser::_isLoading = false;
+      throw;
+    }
     for (size_t i = 0; i < alphabet.size(); i++) {
       _loadedAlphabets.push_back(alphabet[i]);
     }
@@ -205,8 +222,15 @@ Char DefaultTeXFont::getChar(
 }
 
 sptr<Metrics> DefaultTeXFont::getMetrics(const CharFont& cf, float size) {
+  static constexpr float kMissing[4] = {0.f, 0.f, 0.f, 0.f};
+
   auto info = getInfo(cf.fontId);
   const float* m = info->getMetrics(cf.chr);
+  // The bundled fonts do currently list metrics for every char their
+  // extension and next-larger tables point at, but nothing enforces that, and
+  // getMetrics() now reports a miss as nullptr rather than as the 0x4 that
+  // used to fault here. Measure an unknown char as empty instead.
+  if (m == nullptr) m = kMissing;
   Metrics* met = new Metrics(
     m[WIDTH], m[HEIGHT], m[DEPTH], m[IT], size * Formula::PIXELS_PER_POINT, size);
   return sptr<Metrics>(met);
@@ -219,6 +243,10 @@ Extension* DefaultTeXFont::getExtension(const Char& c, TexStyle style) {
   // construct Char for every part
   auto info = getInfo(fc);
   const int* ext = info->getExtension(c.getChar());
+  // The largest char of a delimiter chain isn't required to be extensible:
+  // \langle, \rangle, / and \backslash all end on cmex10 chars that have no
+  // extension recipe, and TeX just uses the tallest variant for those.
+  if (ext == nullptr) return nullptr;
   // 4 parts of extensions, TOP, MID, REP, BOT
   Char* parts[4] = {nullptr};
   for (int i = 0; i < 4; i++) {
@@ -249,33 +277,75 @@ sptr<CharFont> DefaultTeXFont::getLigature(const CharFont& left, const CharFont&
 }
 
 int DefaultTeXFont::getMuFontId() {
-  return _generalSettings[DefaultTeXFontParser::MUFONTID_ATTR];
+  return _generalSettings["mufontid"];
 }
 
 Char DefaultTeXFont::getNextLarger(const Char& c, TexStyle style) {
   auto info = getInfo(c.getFontCode());
   auto ch = info->getNextLarger(c.getChar());
+  // A table miss is reported as nullptr, exactly as getExtension() reports
+  // one. Callers gate on hasNextLarger(), but that is a separate second
+  // lookup of the same key rather than a guarantee about this one, so keep
+  // the char as it is instead of dereferencing the miss.
+  if (ch == nullptr) return c;
   auto newInfo = getInfo(ch->fontId);
   return Char(ch->chr, newInfo->getFont(), ch->fontId, getMetrics(*ch, getSizeFactor(style)));
 }
 
 float DefaultTeXFont::getSpace(TexStyle style) {
-  int spaceFontId = _generalSettings[DefaultTeXFontParser::SPACEFONTID_ATTR];
+  int spaceFontId = _generalSettings["spacefontid"];
   auto info = getInfo(spaceFontId);
   return info->getSpace(getSizeFactor(style) * Formula::PIXELS_PER_POINT);
 }
 
 void DefaultTeXFont::setMathSizes(float ds, float ts, float ss, float sss) {
   if (!_magnificationEnable) return;
-  _generalSettings["scriptfactor"] = abs(ss / ds);
-  _generalSettings["scriptscriptfactor"] = abs(sss / ds);
-  _generalSettings["textfactor"] = abs(ts / ds);
+  // \DeclareMathSizes feeds these straight from the formula, and valueof()
+  // yields 0 for an argument it cannot parse ("\DeclareMathSizes{}{}"), so
+  // ds can be zero and the divisions below would store inf/NaN. These
+  // settings are process-global and never reset, so a single bad formula
+  // would corrupt the size of every formula parsed afterwards -- and an
+  // infinite minHeight makes the delimiter builder in DelimiterFactory spin.
+  // Ignore the request rather than poison the shared state.
+  if (!std::isfinite(ds) || !std::isfinite(ts)
+      || !std::isfinite(ss) || !std::isfinite(sss)
+      || ds == 0.f) {
+    return;
+  }
+  // The quotients need the same care as the inputs: a tiny ds with huge
+  // numerators ("\DeclareMathSizes{1e-38}{3.4e38}{1}{1}") overflows a
+  // factor to inf even though every input is finite, and a zero numerator
+  // ("\DeclareMathSizes{5}{0}{1}{1}") stores 0, which CharBox and
+  // TextRenderingBox draw() paths un-scale by dividing into inf/NaN
+  // painter transforms.
+  const auto sf = abs(ss / ds);
+  const auto ssf = abs(sss / ds);
+  const auto tf = abs(ts / ds);
+  if (!std::isfinite(sf) || sf <= 0.f
+      || !std::isfinite(ssf) || ssf <= 0.f
+      || !std::isfinite(tf) || tf <= 0.f) {
+    return;
+  }
+  _generalSettings["scriptfactor"] = sf;
+  _generalSettings["scriptscriptfactor"] = ssf;
+  _generalSettings["textfactor"] = tf;
   TeXRender::_defaultSize = abs(ds);
 }
 
 void DefaultTeXFont::setMagnification(float mag) {
   if (!_magnificationEnable) return;
+  // Same story as setMathSizes: \magnification takes its value from the
+  // formula and _magFactor is process-global. Non-positive would collapse
+  // every later formula to nothing, so treat it as "not specified".
+  if (!std::isfinite(mag) || mag <= 0.f) return;
   TeXRender::_magFactor = mag / 1000.f;
+}
+
+void DefaultTeXFont::resetMathSizes() {
+  __default_general_settings();
+  // -1 and 0 are the "not specified" sentinels TeXRender::setTextSize tests.
+  TeXRender::_defaultSize = -1;
+  TeXRender::_magFactor = 0;
 }
 
 void DefaultTeXFont::enableMagnification(bool b) {

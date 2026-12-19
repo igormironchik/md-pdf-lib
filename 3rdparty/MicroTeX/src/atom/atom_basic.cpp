@@ -8,7 +8,8 @@
 #include "core/formula.h"
 #include "fonts/fonts.h"
 #include "graphic/graphic.h"
-#include "res/parser/formula_parser.h"
+// PROBE PATCH: tinyxml2-backed XML loaders are unused for static-resource
+// builds. Constants previously pulled from formula_parser.h are inlined.
 
 using namespace std;
 using namespace tex;
@@ -38,11 +39,10 @@ sptr<Box> MathAtom::createBox(Environment& env) {
 
 sptr<Box> HlineAtom::createBox(Environment& env) {
   float drt = env.getTeXFont()->getDefaultRuleThickness(env.getStyle());
-  Box* b = new RuleBox(drt, _width, _shift, _color, false);
-  auto* vb = new VBox();
-  vb->add(sptr<Box>(b));
+  auto vb = sptrOf<VBox>();
+  vb->add(sptrOf<RuleBox>(drt, _width, _shift, _color, false));
   vb->_type = AtomType::hline;
-  return sptr<Box>(vb);
+  return vb;
 }
 
 CumulativeScriptsAtom::CumulativeScriptsAtom(
@@ -117,9 +117,9 @@ SpaceAtom UnderScoreAtom::_s(UnitType::em, 0.06f, 0.f, 0.f);
 
 sptr<Box> UnderScoreAtom::createBox(Environment& env) {
   float drt = env.getTeXFont()->getDefaultRuleThickness(env.getStyle());
-  auto* hb = new HBox(_s.createBox(env));
+  auto hb = sptrOf<HBox>(_s.createBox(env));
   hb->add(sptrOf<RuleBox>(drt, _w.createBox(env)->_width, 0.f));
-  return sptr<Box>(hb);
+  return hb;
 }
 
 /************************************ VRowAtom implementation *************************************/
@@ -151,9 +151,14 @@ void VRowAtom::setRaise(UnitType unit, float r) {
 }
 
 sptr<Atom> VRowAtom::popLastAtom() {
-  auto x = _elements.back();
-  _elements.pop_back();
-  return x;
+  // Guarded like RowAtom::popLastAtom: back()/pop_back() on an empty vector
+  // is undefined, and nothing about the signature warns a caller off.
+  if (!_elements.empty()) {
+    sptr<Atom> x = _elements.back();
+    _elements.pop_back();
+    return x;
+  }
+  return sptrOf<SpaceAtom>(UnitType::point, 0.f, 0.f, 0.f);
 }
 
 void VRowAtom::add(const sptr<Atom>& el) {
@@ -165,7 +170,7 @@ void VRowAtom::append(const sptr<Atom>& el) {
 }
 
 sptr<Box> VRowAtom::createBox(Environment& env) {
-  auto* vb = new VBox();
+  auto vb = sptrOf<VBox>();
   auto interline = sptrOf<StrutBox>(0.f, env.getInterline(), 0.f, 0.f);
 
   if (_halign != Alignment::none) {
@@ -209,7 +214,7 @@ sptr<Box> VRowAtom::createBox(Environment& env) {
     vb->_height = vb->_depth + vb->_height - t;
     vb->_depth = t;
   }
-  return sptr<Box>(vb);
+  return vb;
 }
 
 /*************************************** color atom implementation ********************************/
@@ -223,6 +228,16 @@ ColorAtom::ColorAtom(const sptr<Atom>& atom, color bg, color c)
 
 void ColorAtom::defineColor(const string& name, color c) {
   _colors[name] = c;
+}
+
+void ColorAtom::resetColors() {
+  // Unlike the column-type table, this map ships pre-filled and \definecolor
+  // overwrites entries in place -- "\definecolor{red}{rgb}{0,0,0}" in one
+  // formula made \textcolor{red} black in every formula parsed afterwards.
+  // Clearing would take the built-ins with it, so snapshot them instead. The
+  // first call happens before any formula is parsed, so the copy is pristine.
+  static const std::map<std::string, color> builtin = _colors;
+  _colors = builtin;
 }
 
 sptr<Box> ColorAtom::createBox(Environment& env) {
@@ -284,8 +299,8 @@ AccentedAtom::AccentedAtom(const sptr<Atom>& base, const string& name) {
     throw ex_invalid_symbol_type(
       "The symbol with the name '"
       + name + "' is not defined as an accent ("
-      + TeXSymbolParser::TYPE_ATTR + "='acc') in '"
-      + TeXSymbolParser::RESOURCE_NAME + "'!"
+      + std::string("type") + "='acc') in '"
+      + std::string("TeXSymbols") + "'!"
     );
   }
   _changeSize = true;
@@ -306,8 +321,8 @@ AccentedAtom::AccentedAtom(const sptr<Atom>& base, const sptr<Formula>& acc) {
     throw ex_invalid_symbol_type(
       "The accent Formula represents a single symbol with the name '"
       + _accent->getName() + "', but this symbol is not defined as accent ("
-      + TeXSymbolParser::TYPE_ATTR + "='acc') in '"
-      + TeXSymbolParser::RESOURCE_NAME + "'!"
+      + std::string("type") + "='acc') in '"
+      + std::string("TeXSymbols") + "'!"
     );
   }
 }
@@ -342,7 +357,7 @@ sptr<Box> AccentedAtom::createBox(Environment& env) {
   float delta = _acc ? ec : min(b->_height, tf->getXHeight(style, ch.getFontCode()));
 
   // create vertical box
-  auto* vBox = new VBox();
+  auto vBox = sptrOf<VBox>();
 
   // accent
   sptr<Box> y(nullptr);
@@ -375,13 +390,13 @@ sptr<Box> AccentedAtom::createBox(Environment& env) {
   vBox->_height = total - d;
 
   if (diff < 0) {
-    auto* hb = new HBox(sptrOf<StrutBox>(diff, 0.f, 0.f, 0.f));
-    hb->add(sptr<Box>(vBox));
+    auto hb = sptrOf<HBox>(sptrOf<StrutBox>(diff, 0.f, 0.f, 0.f));
+    hb->add(vBox);
     hb->_width = u;
-    return sptr<Box>(hb);
+    return hb;
   }
 
-  return sptr<Box>(vBox);
+  return vBox;
 }
 
 /************************************ UnderOverAtom implementation *******************************/
@@ -408,7 +423,7 @@ sptr<Box> UnderOverAtom::createBox(Environment& env) {
   }
 
   // create vertical box
-  auto* vBox = new VBox();
+  auto vBox = sptrOf<VBox>();
 
   // last font used by base (for mono-space atoms following)
   env.setLastFontId(b->lastFontId());
@@ -436,14 +451,44 @@ sptr<Box> UnderOverAtom::createBox(Environment& env) {
   // set height and depth
   vBox->_depth = vBox->_height + vBox->_depth - h;
   vBox->_height = h;
-  return sptr<Box>(vBox);
+  return vBox;
 }
 
 /************************************ ScriptsAtom implementation **********************************/
 
 SpaceAtom ScriptsAtom::SCRIPT_SPACE(UnitType::point, 0.5f, 0.f, 0.f);
 
+void Atom::inheritWrapDepth(const sptr<Atom>& base) {
+  if (base == nullptr) return;
+  _wrapDepth = base->_wrapDepth + 1;
+  // A wrapper restarts the count, so destructors recurse this deep per level.
+  constexpr int kMaxWrapDepth = 16;
+  if (_wrapDepth > kMaxWrapDepth) {
+    markLimitExceeded();
+    throw ex_parse("Formula nesting is too deep!");
+  }
+}
+
+namespace {
+
+// Chains nested in wrappers add up, so layout counts its own stack depth.
+constexpr int kMaxScriptsLayoutDepth = 96;
+thread_local int gScriptsLayoutDepth = 0;
+
+struct ScriptsLayoutGuard {
+  ScriptsLayoutGuard() {
+    if (++gScriptsLayoutDepth > kMaxScriptsLayoutDepth) {
+      --gScriptsLayoutDepth;
+      throw ex_parse("Formula nesting is too deep!");
+    }
+  }
+  ~ScriptsLayoutGuard() { --gScriptsLayoutDepth; }
+};
+
+}  // namespace
+
 sptr<Box> ScriptsAtom::createBox(Environment& env) {
+  const ScriptsLayoutGuard guard;
   if (_base == nullptr) {
     auto in = sptrOf<CharAtom>(L'M', "mathnormal");
     _base = sptrOf<PhantomAtom>(in, false, true, true);
@@ -574,7 +619,7 @@ sptr<Box> ScriptsAtom::createBox(Environment& env) {
     }
 
     // create total box
-    auto* vBox = new VBox();
+    auto vBox = sptrOf<VBox>();
     sup->_shift = delta;
     vBox->add(sup);
     // recalculate inter-space
@@ -583,7 +628,7 @@ sptr<Box> ScriptsAtom::createBox(Environment& env) {
     vBox->add(sub);
     vBox->_height = shiftUp + x->_height;
     vBox->_depth = shiftDown + y->_depth;
-    hor->add(sptr<Box>(vBox));
+    hor->add(vBox);
   }
   hor->add(deltaSymbol);
   return hor;
@@ -592,6 +637,9 @@ sptr<Box> ScriptsAtom::createBox(Environment& env) {
 /************************************ BigOperatorAtom implementation ******************************/
 
 void BigOperatorAtom::init(const sptr<Atom>& base, const sptr<Atom>& under, const sptr<Atom>& over) {
+  // A big operator keeps its type when wrapped, so repeated scripts on one
+  // ("\sum^1^1^1") chain BigOperatorAtoms just as scripts chain ScriptsAtoms.
+  inheritWrapDepth(base);
   _base = base;
   _under = under;
   _over = over;
@@ -656,7 +704,7 @@ sptr<Box> BigOperatorAtom::createSideSets(Environment& env) {
   if (_under != nullptr) z = _under->createBox(*(env.subStyle()));
 
   // build vertical box
-  auto* vbox = new VBox();
+  auto vbox = sptrOf<VBox>();
   float bigop5 = tf->getBigOpSpacing5(style), kern = 0;
 
   if (_over != nullptr) {
@@ -682,16 +730,18 @@ sptr<Box> BigOperatorAtom::createSideSets(Environment& env) {
   vbox->_height = h;
   vbox->_depth = total - h;
 
-  return sptr<Box>(vbox);
+  return vbox;
 }
 
 sptr<Box> BigOperatorAtom::createBox(Environment& env) {
+  const ScriptsLayoutGuard guard;
   if (dynamic_cast<SideSetsAtom*>(_base.get())) return createSideSets(env);
 
   TeXFont* tf = env.getTeXFont().get();
   const TexStyle style = env.getStyle();
 
   RowAtom* row = nullptr;
+  sptr<RowAtom> rowCopy;
   auto Base = _base;
 
   auto* ta = dynamic_cast<TypedAtom*>(_base.get());
@@ -699,8 +749,16 @@ sptr<Box> BigOperatorAtom::createBox(Environment& env) {
     auto atom = ta->getBase();
     auto* ra = dynamic_cast<RowAtom*>(atom.get());
     if (ra != nullptr && ra->_lookAtLastAtom && _base->_limitsType != LimitsType::limits) {
-      _base = ra->popLastAtom();
-      row = ra;
+      // The row can be shared through the predefined-formula cache (e.g. the
+      // one inside \lim), and the pop/render/restore dance below mutates it.
+      // On a shared row that mutation is process-global, and a throw mid-way
+      // (the box budget is the reachable one) leaves it corrupted -- missing
+      // or extra trailing atoms -- for every formula rendered afterwards.
+      // Work on a copy: cloning a RowAtom copies its element vector, so pops
+      // and appends never touch the shared one.
+      rowCopy = std::dynamic_pointer_cast<RowAtom>(privateCopy(atom));
+      row = rowCopy.get();
+      _base = row->popLastAtom();
     } else {
       _base = atom;
     }
@@ -760,7 +818,7 @@ sptr<Box> BigOperatorAtom::createBox(Environment& env) {
   z = changeWidth(z, maxW);
 
   // build vertical box
-  auto* vBox = new VBox();
+  auto vBox = sptrOf<VBox>();
 
   float bigop5 = tf->getBigOpSpacing5(style), kern = 0;
 
@@ -792,13 +850,13 @@ sptr<Box> BigOperatorAtom::createBox(Environment& env) {
   vBox->_depth = total - h;
 
   if (row != nullptr) {
-    auto* hb = new HBox(row->createBox(env));
+    auto hb = sptrOf<HBox>(row->createBox(env));
     row->add(_base);
-    hb->add(sptr<Box>(vBox));
+    hb->add(vBox);
     _base = Base;
-    return sptr<Box>(hb);
+    return hb;
   }
-  return sptr<Box>(vBox);
+  return vBox;
 }
 
 /*********************************** SideSetsAtom implementation **********************************/
@@ -822,12 +880,12 @@ sptr<Box> SideSetsAtom::createBox(Environment& env) {
   }
   if (r != nullptr && r->_base == nullptr) r->_base = pa;
 
-  auto hb = new HBox();
+  auto hb = sptrOf<HBox>();
   if (_left != nullptr) hb->add(_left->createBox(env));
   hb->add(bb);
   if (_right != nullptr) hb->add(_right->createBox(env));
 
-  return sptr<Box>(hb);
+  return hb;
 }
 
 /******************************** OverUnderDelimiter implementation *******************************/
@@ -862,7 +920,7 @@ sptr<Box> OverUnderDelimiter::createBox(Environment& env) {
   }
 
   const auto kb = _kern.createBox(env);
-  auto vbox = new VBox();
+  auto vbox = sptrOf<VBox>();
   if (_over) {
     if (sb != nullptr) {
       vbox->add(sb);
@@ -884,5 +942,5 @@ sptr<Box> OverUnderDelimiter::createBox(Environment& env) {
     vbox->_height = base->_height;
     vbox->_depth = total - base->_height;
   }
-  return sptr<Box>(vbox);
+  return vbox;
 }

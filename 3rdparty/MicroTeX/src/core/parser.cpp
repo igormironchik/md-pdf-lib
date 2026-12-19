@@ -12,6 +12,130 @@
 using namespace std;
 using namespace tex;
 
+namespace {
+// Guard against stack overflow from pathologically nested input (deep braces,
+// scripts, \frac/\sqrt nesting). Recursive parsing takes two routes, and both
+// must be counted: brace groups via getArgument(), scripts via getScripts()
+// and sub-formulas (\frac, \sqrt, ...) via nested Formula construction all
+// re-enter TeXParser::parse(); brace-less command chains ("\sqrt\sqrt x")
+// instead recurse through getCommandWithArgs() without touching parse() at
+// all. Both sites take a guard against this one counter, so the limit bounds
+// their combined depth -- and with it the depth of the atom tree that
+// createBox() later recurses over.
+//
+// The limit has to leave room for the throw, not just for the descent, and
+// that is what makes it much smaller than it looks like it could be. Reaching
+// a given depth costs far less stack than unwinding from it: measured on
+// Windows, a 1MB stack parses 249 nested groups happily but dies inside the
+// throw the guard raises at 250, and a 512KB stack dies in the throw at 60.
+// The old limit of 250 therefore never actually protected anything -- the
+// process aborted, uncatchably, at the exact depth the guard was meant to
+// reject, on "{" repeated 250 times or "x" followed by 250 "^{". 48 stays
+// clear of the throw budget on a 512KB stack (the smallest a formula is
+// likely to be parsed on -- secondary threads on macOS) and is still three
+// times deeper than the deepest formula in the render corpus, whose most
+// nested cases (\cfrac chains, stacked \sqrt, Maxwell's equations) sit under
+// 16. Raising it again means re-measuring the throw, not just the descent.
+// thread_local because formulas may be parsed on worker threads concurrently.
+constexpr int kMaxParseDepth = 48;
+thread_local int gParseDepth = 0;
+
+// A macro or environment expansion splices its replacement back into _latex
+// and rewinds the cursor onto it, so a self-referential definition expands
+// again and again. Two bounds are needed, because either one alone leaves the
+// other side unbounded:
+//  - how much text an expansion may produce, or a definition that grows the
+//    formula every round (\newcommand{\x}{\x\x}) runs out of memory first;
+//  - the accumulated cost of the expansions, since each one re-copies and
+//    re-scans the text around it and therefore costs a share of the current
+//    formula length. A count limit alone does not bound that product:
+//    \newenvironment{a}{\begin{a}...}{} rewrites the same 400 characters
+//    forever, staying inside any count while every round rescans the whole
+//    formula, and a 450-character message froze the parse for minutes.
+// Real formulas are a few hundred characters and expand a handful of times,
+// which is a millionth of the work limit.
+constexpr int kMaxExpansions = 10000;
+constexpr int kMaxExpandedLength = 64 * 1024;
+constexpr int64_t kMaxExpansionWork = 32 * 1024 * 1024;
+// thread_local because formulas may be parsed on worker threads concurrently.
+// Deliberately not reset on throw: parsing swallows ex_parse in several places
+// (partial mode, per-argument sub-formulas), so a self-restarting budget would
+// not bound anything.
+thread_local int64_t gExpansionWork = 0;
+thread_local int64_t gExpandedTotal = 0;
+thread_local int64_t gExpandedCap = 0;
+thread_local bool gLimitExceeded = false;
+
+[[noreturn]] void failLimit(const char* what) {
+  gLimitExceeded = true;
+  throw ex_parse(what);
+}
+
+// Charged before an expansion runs, not after: the cost being bounded is the
+// scanning and copying the expansion is about to do, and once the budget is
+// spent every further call must fail before paying it again. Partial mode
+// swallows the throw, so an expansion that only failed afterwards kept doing
+// the full work on every turn.
+void countExpansion(int length) {
+  gExpansionWork += length;
+  if (gExpansionWork > kMaxExpansionWork) {
+    failLimit("Formula expands too much!");
+  }
+}
+
+bool isCommandLetter(wchar_t ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '@';
+}
+
+// Each parser caps its own text, so many small ones must share a cap too.
+void countExpanded(size_t length) {
+  gExpandedTotal += int64_t(length);
+  if (gExpandedTotal > gExpandedCap) {
+    failLimit("Formula expands too much!");
+  }
+}
+
+struct ParseDepthGuard {
+  ParseDepthGuard() {
+    if (++gParseDepth > kMaxParseDepth) {
+      --gParseDepth;
+      failLimit("Formula nesting is too deep!");
+    }
+  }
+  ~ParseDepthGuard() { --gParseDepth; }
+};
+}  // namespace
+
+namespace tex {
+void resetExpansionWork(size_t sourceLength) {
+  // Dense real formulas expand to under 12 times their own length.
+  constexpr int64_t kMaxExpandedPerSourceChar = 16;
+  gExpansionWork = 0;
+  gExpandedTotal = 0;
+  gExpandedCap = kMaxExpandedLength
+    + kMaxExpandedPerSourceChar * int64_t(sourceLength);
+}
+
+void countParseWork(int64_t amount) {
+  gExpansionWork += amount;
+  if (gExpansionWork > kMaxExpansionWork) {
+    failLimit("Formula expands too much!");
+  }
+}
+
+void resetLimitExceeded() {
+  gLimitExceeded = false;
+}
+
+void markLimitExceeded() {
+  gLimitExceeded = true;
+}
+
+bool limitExceeded() {
+  return gLimitExceeded;
+}
+}  // namespace tex
+
 const wchar_t TeXParser::ESCAPE = '\\';
 const wchar_t TeXParser::L_GROUP = '{';
 const wchar_t TeXParser::R_GROUP = '}';
@@ -84,6 +208,7 @@ void TeXParser::init(
   _line = _col = 0;
   _group = 0;
   _atIsLetter = 0;
+  _expansions = 0;
   _insertion = _arrayMode = _isMathMode = false;
   _isPartial = _hideUnknownChar = true;
 
@@ -107,11 +232,19 @@ void TeXParser::reset(const wstring& latex) {
   _latex = latex;
   _len = latex.length();
   _formula->_root = nullptr;
+  _formula->_overCount = 0;
+  // Only \left...\right consumes this list, from its own local formula, so
+  // a \middle written outside one is parked here and never taken. The shared
+  // LaTeX::_formula is reused for every parse, so without clearing it those
+  // atoms -- and the whole subtree each one holds -- accumulated for the
+  // lifetime of the process.
+  _formula->_middle.clear();
   _pos = 0;
   _spos = 0;
   _line = 0;
   _col = 0;
   _group = 0;
+  _expansions = 0;
   _insertion = false;
   _atIsLetter = 0;
   _arrayMode = false;
@@ -128,6 +261,11 @@ sptr<Atom> TeXParser::popLastAtom() const {
 }
 
 sptr<Atom> TeXParser::popFormulaAtom() const {
+  // TeX allows one per group: each further one nests all that came before.
+  constexpr int kMaxOversPerGroup = 4;
+  if (++_formula->_overCount > kMaxOversPerGroup) {
+    failLimit("Formula nesting is too deep!");
+  }
   auto a = _formula->_root;
   _formula->_root = nullptr;
   return a;
@@ -139,7 +277,12 @@ void TeXParser::addAtom(const sptr<Atom>& atom) const {
 
 void TeXParser::addRow() const {
   if (!_arrayMode) throw ex_parse("Can not add row in none-array mode!");
-  ((ArrayFormula*) _formula)->addRow();
+  // _formula may temporarily point at a plain Formula (e.g. a brace-group
+  // argument in getArgument), a C-style downcast would read past the end
+  // of the object.
+  auto* arr = dynamic_cast<ArrayFormula*>(_formula);
+  if (arr == nullptr) throw ex_parse("Can not add row in none-array mode!");
+  arr->addRow();
 }
 
 wstring TeXParser::getDollarGroup(wchar_t openclose) {
@@ -283,6 +426,7 @@ wstring TeXParser::getOverArgument() {
           _pos < _len - 1
           && _latex[_pos] == 'c'
           && _latex[_pos + 1] == 'r'
+          && (_pos + 2 >= _len || !isCommandLetter(_latex[_pos + 2]))
           && ogroup == 1) {
           ogroup--;
           _pos--;
@@ -342,6 +486,13 @@ void TeXParser::insert(int beg, int end, const wstring& formula) {
 }
 
 wstring TeXParser::getCommandWithArgs(const wstring& command) {
+  // A command whose argument is another command, with no braces between them
+  // ("\sqrt\sqrt\sqrt x"), recurses getCommandWithArgs -> getOptsArgs ->
+  // getArg -> getCommandWithArgs without ever re-entering parse(), so the
+  // guard there does not see it. Share the same counter: the two recursions
+  // interleave and it is the combined native depth that overflows the stack.
+  ParseDepthGuard depthGuard;
+
   if (command == L"left") return getGroup(L"\\left", L"\\right");
 
   auto mac = MacroInfo::get(command);
@@ -410,6 +561,16 @@ wstring TeXParser::forwardBalancedGroup() {
 }
 
 void TeXParser::getOptsArgs(int argc, int opts, Args& args) {
+  // Every index below is computed from argc, and the option slots start at
+  // argc + 1, so a negative count writes before the start of the vector and a
+  // huge one asks for an allocation that cannot succeed. Callers take argc
+  // from a MacroInfo, which a user-defined command populates from the formula
+  // text, so this is the one place that has to hold the invariant for all of
+  // them regardless of how the macro was defined.
+  if (!isValidMacroArgc(argc)) {
+    throw ex_parse("Bad number of arguments for a command!");
+  }
+
   // A maximum of 10 options can be passed to a command,
   // the value will be added at the tail of the args if found any,
   // the last (maximum to 12th) value is reserved for returned value
@@ -465,12 +626,12 @@ bool TeXParser::isValidName(const wstring& com) const {
   int l = com.length();
   while (p < l) {
     c = com[p];
-    if (!isalpha(c) && (_atIsLetter == 0 || c != '@'))
+    if (!isAsciiAlpha(c) && (_atIsLetter == 0 || c != '@'))
       break;
     p++;
   }
 
-  return isalpha(c);
+  return isAsciiAlpha(c);
 }
 
 sptr<Atom> TeXParser::processEscape() {
@@ -511,9 +672,20 @@ sptr<Atom> TeXParser::processCommands(const wstring& cmd, MacroInfo* mac) {
   args[0] = cmd;
 
   if (NewCommandMacro::isMacro(cmd)) {
+    // Same self-reference guard as inflateNewCmd: insert() rewinds the parse
+    // position to the replacement, so a macro that expands to itself would
+    // loop here forever once preprocess() has given up on it.
+    if (++_expansions > kMaxExpansions) {
+      throw ex_parse("Too many macro expansions!");
+    }
+    countExpansion(_len);
     // The last value in "args" is the replacement string
     auto ret = mac->invoke(*this, args);
+    countExpanded(args.back().size());
     insert(_spos, _pos, args.back());
+    if (_len > kMaxExpandedLength) {
+      failLimit("Formula expands too much!");
+    }
     return ret;
   }
 
@@ -591,39 +763,73 @@ sptr<Atom> TeXParser::getScripts(wchar_t first) {
 }
 
 sptr<Atom> TeXParser::getArgument() {
-  skipWhiteSpace();
-  wchar_t ch;
-  if (_pos < _len) ch = _latex[_pos];
-  else return sptrOf<EmptyAtom>();
+  // Looped rather than recursive. Expanding a user macro splices the
+  // replacement back into _latex and rewinds the cursor onto it, so the
+  // argument has to be read again from the top -- and a self-referential
+  // definition (\newcommand{\a}{\a}) makes that happen over and over. Doing
+  // it by calling getArgument() again grew the native stack once per
+  // expansion, and nothing bounded that growth: the parse-depth guard is
+  // taken only in parse() and getCommandWithArgs(), neither of which is on
+  // this path, leaving only kMaxExpansions -- about three times more turns
+  // than a 1MB stack survives. The overflow was a hardware fault, not an
+  // exception, so the caller's catch could not contain it and the process
+  // died on "\newcommand{\a}{\a}\frac{x^\a}{y}". The loop keeps the same
+  // one-frame cost however many times the argument is re-read, while
+  // kMaxExpansions still bounds the number of turns.
+  for (;;) {
+    skipWhiteSpace();
+    wchar_t ch;
+    if (_pos < _len) ch = _latex[_pos];
+    else return sptrOf<EmptyAtom>();
 
-  if (ch == L_GROUP) {
-    Formula tf;
-    Formula* tmp = _formula;
-    _formula = &tf;
+    if (ch == L_GROUP) {
+      Formula tf;
+      Formula* tmp = _formula;
+      _formula = &tf;
+      // The group is parsed into a plain Formula, so row commands (\\, \cr)
+      // inside it must not see the enclosing array mode: addRow would
+      // downcast the temporary to ArrayFormula (e.g. \\int^{\\infty}, where
+      // the first \\ wraps the rest in an ArrayFormula and the second is
+      // parsed inside the superscript group).
+      const bool arrayMode = _arrayMode;
+      _arrayMode = false;
+      _pos++;
+      _group++;
+      try {
+        parse();
+      } catch (...) {
+        // Restore before unwinding: leaving _formula pointing at the dead
+        // stack temporary poisons every later parse made with this parser
+        // (the shared LaTeX::_formula one lives forever), turning the next
+        // tp._formula dereference into a use-after-free.
+        _formula = tmp;
+        _arrayMode = arrayMode;
+        throw;
+      }
+      _formula = tmp;
+      _arrayMode = arrayMode;
+      if (_formula->_root == nullptr) {
+        auto* rm = new RowAtom();
+        rm->add(tf._root);
+        return sptr<Atom>(rm);
+      }
+      return tf._root;
+    }
+
+    if (ch == ESCAPE) {
+      ParseDepthGuard depthGuard;
+      auto atom = processEscape();
+      if (_insertion) {
+        _insertion = false;
+        continue;
+      }
+      return atom;
+    }
+
+    auto atom = convertCharacter(ch, true);
     _pos++;
-    _group++;
-    parse();
-    _formula = tmp;
-    if (_formula->_root == nullptr) {
-      auto* rm = new RowAtom();
-      rm->add(tf._root);
-      return sptr<Atom>(rm);
-    }
-    return tf._root;
-  }
-
-  if (ch == ESCAPE) {
-    auto atom = processEscape();
-    if (_insertion) {
-      _insertion = false;
-      return getArgument();
-    }
     return atom;
   }
-
-  auto atom = convertCharacter(ch, true);
-  _pos++;
-  return atom;
 }
 
 pair<UnitType, float> TeXParser::getLength() {
@@ -693,6 +899,14 @@ void TeXParser::preprocessNewCmd(wstring& cmd, Args& args, int& pos) {
 }
 
 void TeXParser::inflateNewCmd(wstring& cmd, Args& args, int& pos) {
+  // A self-referential macro (e.g. \newcommand{\x}{\x}\x) re-inserts its own
+  // name and rewinds, so preprocess() would inflate it forever. Bound the
+  // total number of inflations per preprocess pass; real formulas use only a
+  // handful. In partial mode this is swallowed like any other parse error.
+  if (++_expansions > kMaxExpansions) {
+    throw ex_parse("Too many macro expansions!");
+  }
+  countExpansion(_len);
   // The macro must exists
   auto mac = MacroInfo::get(cmd);
   getOptsArgs(mac->_argc, mac->_posOpts, args);
@@ -700,6 +914,7 @@ void TeXParser::inflateNewCmd(wstring& cmd, Args& args, int& pos) {
   try {
     mac->invoke(*this, args);
     // The last element is the returned value (after inflated macro)
+    countExpanded(args.back().size());
     _latex.replace(pos, _pos - pos, args.back());
   } catch (ex_parse& e) {
     if (!_isPartial) throw;
@@ -707,9 +922,20 @@ void TeXParser::inflateNewCmd(wstring& cmd, Args& args, int& pos) {
   }
   _len = _latex.length();
   _pos = pos;
+  if (_len > kMaxExpandedLength) {
+    failLimit("Formula expands too much!");
+  }
 }
 
 void TeXParser::inflateEnv(wstring& cmd, Args& args, int& pos) {
+  // An environment whose begin-definition opens the same environment
+  // (\newenvironment{a}{\begin{a}...}{}) re-inserts \begin{a} and rewinds
+  // exactly the way a self-referential macro does, so it needs the same two
+  // bounds -- on the number of expansions and on the text they may produce.
+  if (++_expansions > kMaxExpansions) {
+    throw ex_parse("Too many macro expansions!");
+  }
+  countExpansion(_len);
   getOptsArgs(1, 0, args);
   wstring env = args[1] + L"@env";
   auto mac = MacroInfo::get(env);
@@ -722,7 +948,7 @@ void TeXParser::inflateEnv(wstring& cmd, Args& args, int& pos) {
     );
   }
   vector<wstring> optargs;
-  getOptsArgs(mac->_argc - 1, 0, optargs);
+  if (mac->_argc > 1) getOptsArgs(mac->_argc - 1, 0, optargs);
   wstring grp = getGroup(L"\\begin{" + args[1] + L"}", L"\\end{" + args[1] + L"}");
   wstring expr = L"{\\makeatletter \\" + args[1] + L"@env";
   for (int i = 1; i <= mac->_argc - 1; i++) expr += L"{" + optargs[i] + L"}";
@@ -730,6 +956,9 @@ void TeXParser::inflateEnv(wstring& cmd, Args& args, int& pos) {
   _latex.replace(pos, _pos - pos, expr);
   _len = _latex.length();
   _pos = pos;
+  if (_len > kMaxExpandedLength) {
+    failLimit("Formula expands too much!");
+  }
 }
 
 void TeXParser::preprocess() {
@@ -782,10 +1011,25 @@ void TeXParser::preprocess() {
   _len = _latex.length();
 }
 
+void TeXParser::addEmptyRootIfNeeded() {
+  // Array mode is excluded because there the cells, not the root, carry the
+  // content, and an added atom would become a stray extra cell.
+  if (_formula->_root == nullptr && !_arrayMode) {
+    _formula->add(sptrOf<EmptyAtom>());
+  }
+}
+
 void TeXParser::parse() {
+  ParseDepthGuard depthGuard;
+  // Input that produces no atom at all must still leave a root behind: the
+  // ~40 wrapper atoms built from macro arguments (TextStyleAtom, LapedAtom,
+  // TypedAtom, ScaleAtom, RotateAtom, ...) dereference their base unchecked.
+  // An empty argument was already covered here, but a blank one -- "{ }",
+  // "{\t}", "{~}" -- parses successfully and simply adds nothing, so the
+  // substitution has to happen after the loop as well, not just on this
+  // early return.
   if (_len == 0) {
-    if (_formula->_root == nullptr && !_arrayMode)
-      _formula->add(sptrOf<EmptyAtom>());
+    addEmptyRootIfNeeded();
     return;
   }
 
@@ -819,7 +1063,10 @@ void TeXParser::parse() {
         if (!_isMathMode) {  // we are in mbox
           TexStyle style = TexStyle::text;
           bool doubleDollar = false;
-          if (_latex[_pos] == DOLLAR) {
+          // Bounds-check: a trailing $ in text mode (e.g. \text{$$}) leaves
+          // _pos at _len here, and getDollarGroup can push it one past _len,
+          // so an unguarded _latex[_pos] reads out of range.
+          if (_pos < _len && _latex[_pos] == DOLLAR) {
             style = TexStyle::display;
             doubleDollar = true;
             _pos++;
@@ -831,7 +1078,7 @@ void TeXParser::parse() {
           );
           _formula->add(atom);
           if (doubleDollar) {
-            if (_latex[_pos] == DOLLAR) _pos++;
+            if (_pos < _len && _latex[_pos] == DOLLAR) _pos++;
           }
         }
       }
@@ -846,7 +1093,10 @@ void TeXParser::parse() {
         break;
       case L_GROUP: {
         auto atom = getArgument();
-        if (atom != nullptr) atom->_type = AtomType::ordinary;
+        if (atom != nullptr && atom->_type != AtomType::ordinary) {
+          atom = privateCopy(atom);
+          atom->_type = AtomType::ordinary;
+        }
         _formula->add(atom);
       }
         break;
@@ -925,6 +1175,8 @@ void TeXParser::parse() {
         break;
     }
   }
+
+  addEmptyRootIfNeeded();
 }
 
 sptr<Atom> TeXParser::convertCharacter(wchar_t c, bool oneChar) {
@@ -1006,9 +1258,23 @@ sptr<Atom> TeXParser::convertCharacter(wchar_t c, bool oneChar) {
       if (!_isMathMode) {
         auto it = Formula::_symbolTextMappings.find(c);
         if (it != Formula::_symbolTextMappings.end()) {
-          auto atom = SymbolAtom::get(it->second);
-          atom->setUnicode(c);
-          return atom;
+          // Copy before writing: SymbolAtom::get() hands out an entry of the
+          // process-wide symbol cache, so stamping the unicode straight into
+          // it changes that symbol for every formula parsed afterwards --
+          // a \text{} holding U+FF08 left the shared "lbrack" atom, the one
+          // every ordinary "(" resolves to, stamped for the life of the
+          // process.
+          // The lookup can still miss: a few mappings name glyphs that no
+          // registered symbol provides (the Greek capitals map to the glyph
+          // itself, e.g. "Α"), and ex_symbol_not_found is not an ex_parse, so
+          // it is not swallowed by partial mode and killed the whole formula.
+          // Fall through to the formula-mapping/character paths instead.
+          try {
+            auto atom = sptrOf<SymbolAtom>(*SymbolAtom::get(it->second));
+            atom->setUnicode(c);
+            return atom;
+          } catch (ex_symbol_not_found&) {
+          }
         }
       }
       auto it = Formula::_symbolFormulaMappings.find(c);

@@ -1,4 +1,4 @@
-#include "config.h"
+#include "../../config.h"
 
 #if defined(BUILD_QT) && !defined(MEM_CHECK)
 
@@ -86,6 +86,14 @@ public:
   Graphics2D_qt(QPainter* painter);
 
   QPainter* getQPainter() const;
+
+  // Fills glyph outlines directly, bypassing the platform glyph
+  // rasterization (see the comment in the implementation).
+  void drawTextAsPath(
+    const QFont& font,
+    const QString& text,
+    float x,
+    float y);
 
   virtual void setColor(color c) override;
 
