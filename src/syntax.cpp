@@ -87,6 +87,10 @@ void Syntax::applyFormat(int offset,
 
 Syntax::Colors Syntax::prepare(const QStringList &lines)
 {
+    if (!definition().isValid()) {
+        return {};
+    }
+
     KSyntaxHighlighting::State st;
     m_currentLineNumber = 0;
     m_currentColors.clear();

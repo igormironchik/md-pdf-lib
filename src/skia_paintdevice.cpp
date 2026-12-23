@@ -223,9 +223,7 @@ void SkiaPaintEngine::drawPath(const QPainterPath &path)
 {
     if (d->m_isDrawing) {
         SkPathBuilder p;
-        p.setFillType(path.fillRule() == Qt::WindingFill
-                          ? SkPathFillType::kWinding
-                          : SkPathFillType::kEvenOdd);
+        p.setFillType(path.fillRule() == Qt::WindingFill ? SkPathFillType::kWinding : SkPathFillType::kEvenOdd);
 
         QPointF subPathStart;
         QPointF currentPos;
